@@ -1,0 +1,122 @@
+
+name: Claim Manager
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  issues: write
+
+jobs:
+  handle-claim:
+    if: github.event.issue.pull_request == null
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Process claim
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issue = context.payload.issue;
+            const comment = context.payload.comment;
+            const username = comment.user.login;
+
+            // Only process /claim commands
+            if (comment.body.trim().toLowerCase() !== '/claim') {
+              return;
+            }
+
+            // Check whether the issue is open
+            if (issue.state !== 'open') {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number,
+                body: `@${username} This issue is closed. You cannot claim it.`
+              });
+              return;
+            }
+
+            // Check the first-come label
+            const isFirstCome = issue.labels.some(
+              label => label.name.toLowerCase() === 'first-come'
+            );
+
+            if (!isFirstCome) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number,
+                body: `@${username} This issue is not open for claims.`
+              });
+              return;
+            }
+
+            // Don't accept claims on assigned issues
+            if (issue.assignees.length > 0) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number,
+                body: `@${username} This issue is already assigned.`
+              });
+              return;
+            }
+
+            // Fetch all comments on this issue
+            const comments = await github.paginate(
+              github.rest.issues.listComments,
+              {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number,
+                per_page: 100
+              }
+            );
+
+            // Ensure the triggering comment is included
+            if (!comments.some(c => c.id === comment.id)) {
+              comments.push(comment);
+            }
+
+            // Find all valid claim comments in chronological order
+            const claimComments = comments
+              .filter(c => c.body.trim().toLowerCase() === '/claim')
+              .sort((a, b) =>
+                new Date(a.created_at) - new Date(b.created_at)
+              );
+
+            // Keep only the first claim from each participant
+            const firstClaims = new Map();
+
+            for (const claim of claimComments) {
+              const user = claim.user.login.toLowerCase();
+
+              if (!firstClaims.has(user)) {
+                firstClaims.set(user, claim);
+              }
+            }
+
+            const queue = [...firstClaims.entries()];
+            const position = queue.findIndex(
+              ([user]) => user === username.toLowerCase()
+            ) + 1;
+
+            if (position === 0) {
+              return;
+            }
+
+            const firstClaim = firstClaims.get(username.toLowerCase());
+
+            // Prevent duplicate queue entries
+            const message = firstClaim.id !== comment.id
+              ? `@${username} You're already in the queue at position ${position}. Your duplicate claim has been ignored.`
+              : `@${username} Valid claim received! You're position ${position} in the queue. A mentor will check your eligibility and assign you shortly. Your 48 hours start when you're assigned.`;
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issue.number,
+              body: message
+            });
